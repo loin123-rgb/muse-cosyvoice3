@@ -1,8 +1,9 @@
-"""Muse file inbox -> CosyVoice 3 -> Windows default audio. No network listener."""
+"""Muse file inbox -> IndexTTS-2.5 -> Windows default audio. No network listener."""
 
 import ctypes
 import datetime
 import hashlib
+import json
 import logging
 import os
 import queue
@@ -17,18 +18,23 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from types import SimpleNamespace
 
-from emotion import Control, Tone, MODES, PLAIN, sentences
-from engine_panel import Options, Panel, compare
-from index_link import COSY, INDEX, Index
-from voice_bank import Library, Voice, tempo
+from emotion import MODES, Control, Tone, sentences
+from index_link import Index, validate
+from voice_bank import Library, Voice, atomic_write, tempo
 
 base = Path(__file__).resolve().parent
-engine = Path(
-    os.getenv(
-        "COSYVOICE_ROOT",
-        (base if (base / "cosyvoice/cli").is_dir() else base / "engine"),
-    )
-).resolve()
+engine = base
+settings = base / "engines.local.json"
+
+
+def runtime():
+    try:
+        return Path(json.loads(settings.read_text("utf-8-sig"))["root"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return base / "index-runtime"
+
+
+root = runtime()
 inbox = base / "inbox"
 inbox.mkdir(exist_ok=True)
 v = SimpleNamespace()
@@ -36,25 +42,16 @@ v = SimpleNamespace()
 
 emotion_path = base / "emotion.local.json"
 control = Control.load(emotion_path)
-options = Options(base)
 index = Index()
 library = Library(base, engine)
 active = library.current
 
 
 def init():
-    sys.path[:0] = [str(engine), str(engine / "third_party/Matcha-TTS")]
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    import torch
-    from cosyvoice.cli.cosyvoice import AutoModel
     from opencc import OpenCC
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("請檢查 NVIDIA 驅動與 CUDA 版 PyTorch")
     v.cc = OpenCC("t2s")
-    v.model = AutoModel(model_dir=str(engine / "model"), fp16=True)
-    if v.model.sample_rate != 24000:
-        raise RuntimeError("請使用指定的 24 kHz CosyVoice 3 模型")
+    index.ensure(root)
 
 
 logfile = base / "bridge-status.log"
@@ -83,7 +80,7 @@ def note(kind, detail=""):
 def watch():
     seen = {}
     while True:
-        if not ready or paused:
+        if not ready or paused or not active.wav:
             time.sleep(0.2)
             continue
         try:
@@ -128,7 +125,6 @@ def watch():
                             line,
                             time.perf_counter(),
                             active,
-                            options.current,
                             tone,
                         )
                     )
@@ -185,53 +181,19 @@ def audio():
             note("音訊錯誤", type(e).__name__)
 
 
-def render(text, profile, name, tone=Tone()):
-    if name == INDEX:
-        yield from tempo(
-            index.chunks(
-                options.root,
-                profile.source(base, engine),
-                v.cc.convert(text),
-                tone.vector(),
-            ),
-            profile.speed,
-        )
-        return
-    speaker = profile.source(base, engine)
-    prompt = "You are a helpful assistant.<|endofprompt|>" + v.cc.convert(
-        profile.transcript
+def render(text, profile, tone):
+    yield from tempo(
+        index.chunks(
+            root, profile.source(base, engine), v.cc.convert(text), tone.vector()
+        ),
+        profile.speed,
     )
-    cache_key = (speaker, speaker.stat().st_mtime_ns, prompt)
-    expressive = tone.name != PLAIN
-    if not expressive and getattr(v, "cached", None) != cache_key:
-        profile.validate(base, engine)
-        v.model.add_zero_shot_spk(prompt, str(speaker), "voice")
-        v.cached = cache_key
-    v.model.model.token_hop_len = 25
-
-    def chunks():
-        infer = (
-            v.model.inference_instruct2 if expressive else v.model.inference_zero_shot
-        )
-        for packet in infer(
-            v.cc.convert(text),
-            tone.instruction() if expressive else prompt,
-            str(speaker),
-            zero_shot_spk_id="" if expressive else "voice",
-            stream=True,
-            text_frontend=False,
-        ):
-            a = packet["tts_speech"].flatten().cpu().float().contiguous().numpy()
-            if len(a):
-                yield a
-
-    yield from tempo(chunks(), profile.speed)
 
 
-def synth(text, key, profile, warm=False, name=COSY, tone=Tone()):
+def synth(text, key, profile, warm=False, tone=Tone()):
     t0 = time.perf_counter()
     length = 0
-    for a in render(text, profile, name, tone):
+    for a in render(text, profile, tone):
         if key == epoch and not warm:
             pcm.put((key, a, length == 0, t0))
         length += len(a)
@@ -249,52 +211,20 @@ def worker():
     try:
         note("正在載入模型")
         init()
-        note("正在暖機")
-        synth("早安，今天想先做什麼呢？", 0, active, True)
+        if active.wav:
+            note("正在暖機")
+            synth("早安，今天想先做什麼呢？", 0, active, True)
         ready = True
-        note("已就緒", "等待 Muse 新台詞")
+        note(
+            "已就緒",
+            "等待 Muse 新台詞" if active.wav else "請先匯入 WAV 或設計音色並儲存",
+        )
     except Exception as e:
         note("啟動失敗", type(e).__name__)
         events.put(("error", str(e)))
         return
     while True:
-        try:
-            job = jobs.get(timeout=2)
-        except queue.Empty:
-            if index.process and options.current != INDEX:
-                index.close()
-            continue
-        if job[0] == "compare":
-            _, profile, text, reply, folder, tone = job
-            try:
-                import torch
-
-                index.ensure(options.root)
-                # Prime both engines before measuring, with the same speaker.
-                for name in [COSY, INDEX]:
-                    for _ in render("早安，今天過得怎麼樣？", profile, name):
-                        pass
-                torch.cuda.reset_peak_memory_stats()
-                reply.put(
-                    compare(
-                        folder,
-                        profile,
-                        text,
-                        lambda t, p, n: render(t, p, n, tone),
-                        lambda name: (
-                            index.peak
-                            if name == INDEX
-                            else torch.cuda.max_memory_allocated()
-                        ),
-                    )
-                )
-            except Exception as exc:
-                reply.put(RuntimeError(str(exc)))
-            finally:
-                if options.current != INDEX:
-                    index.close()
-            continue
-        key, line, arrived, profile, name, tone = job
+        key, line, arrived, profile, tone = jobs.get()
         if key != epoch:
             continue
         try:
@@ -312,7 +242,7 @@ def worker():
                 continue
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
             events.put(("語氣", tone.name))
-            synth(line, key, profile, name=name, tone=tone)
+            synth(line, key, profile, tone=tone)
         except Exception as e:
             note("合成失敗", type(e).__name__)
             events.put(("error", str(e)))
@@ -349,7 +279,15 @@ def pump():
             count.set(count.get() + 1)
     preview_btn.config(state="normal" if ready else "disabled")
     summary.set(
-        ("暫停中" if paused else "接收中" if ready else "準備中")
+        (
+            "暫停中"
+            if paused
+            else "接收中"
+            if ready and active.wav
+            else "待選音色"
+            if ready
+            else "準備中"
+        )
         + f"   ·   {count.get()} 句"
     )
     app.after(130, pump)
@@ -361,6 +299,9 @@ def draft():
 
 def show_source():
     profile = draft()
+    if not profile.wav:
+        filename.set("請選 WAV 或設計新音色")
+        return
     src = profile.source(base, engine)
     try:
         import soundfile as sf
@@ -374,7 +315,7 @@ def show_source():
 
 
 def load(name):
-    profile = library.profiles[name]
+    profile = library.profiles.get(name, library.default)
     selected.set(name)
     title.set(name)
     filevar.set(profile.wav)
@@ -403,7 +344,7 @@ def choose():
     script.delete("1.0", "end")
     script.focus_set()
     show_source()
-    hint.set("請填入錄音實際說的內容，再試聽或儲存。")
+    hint.set("可以直接試聽或儲存，逐字稿選填。")
 
 
 preview_folder = tempfile.TemporaryDirectory(prefix="muse-preview-")
@@ -446,7 +387,7 @@ def apply_voice(name, profile):
         if (
             name in library.profiles
             and profile != library.profiles[name]
-            and name != "官方範例"
+            and name != "尚未設定"
         ):
             if not messagebox.askyesno(
                 "更新音色", f"要更新「{name}」嗎？想保留舊版可先換個名稱。"
@@ -471,7 +412,7 @@ def queue_preview(text, profile):
         text, tone = control.resolve(text)
         if not text:
             raise ValueError("請在情緒標記後輸入台詞。")
-    jobs.put_nowait((epoch, text, time.perf_counter(), profile, options.current, tone))
+    jobs.put_nowait((epoch, text, time.perf_counter(), profile, tone))
 
 
 def listen_design(text, profile):
@@ -483,67 +424,23 @@ def listen_design(text, profile):
     queue_preview(text, profile)
 
 
-panel = None
-
-
-def switch(name):
-    try:
-        options.set(name)
-        engine_var.set(name)
-        hint.set("新台詞使用 " + name + "。已排隊的語音沿用原引擎。")
-    except Exception:
-        engine_var.set(options.current)
-        raise
-
-
-def select_engine(event):
-    try:
-        switch(engine_var.get())
-    except Exception as exc:
-        messagebox.showerror("請在引擎盲聽設定模型", str(exc))
-
-
-def enqueue_compare(profile, text, reply, folder):
-    if not ready or jobs.full():
-        raise ValueError("請等接收器就緒後再比較。")
-    import shutil
-
-    text, tone = control.resolve(text)
-    if not text:
-        raise ValueError("請輸入台詞。")
-    frozen = folder / "reference.wav"
-    shutil.copyfile(profile.source(base, engine), frozen)
-    jobs.put_nowait(
-        (
-            "compare",
-            Voice(str(frozen), profile.transcript, profile.speed),
-            text,
-            reply,
-            folder,
-            tone,
-        )
+def locate():
+    folder = filedialog.askdirectory(
+        parent=app, title="選擇可信任的 IndexTTS-2.5 資料夾"
     )
-
-
-def open_compare(profile=None, name=None, text=None):
-    global panel
+    if not folder:
+        return
     try:
-        profile = profile or draft()
-        profile.validate(base, engine)
-        if panel is None:
-            panel = Panel(
-                app,
-                options,
-                preview_folder.name,
-                enqueue_compare,
-                listen_design,
-                switch,
-                apply_voice,
-                skip,
-            )
-        panel.show(profile, name or title.get(), text or sample.get())
+        validate(Path(folder))
+        if messagebox.askyesno(
+            "IndexTTS-2.5",
+            f"信任此目錄內的 Python 和模型？下次啟動時使用。\n{folder}",
+            parent=app,
+        ):
+            atomic_write(settings, json.dumps({"root": folder}).encode())
+            hint.set("已儲存 IndexTTS 路徑，請重開工作室。")
     except Exception as exc:
-        messagebox.showerror("引擎盲聽", str(exc))
+        messagebox.showerror("IndexTTS", str(exc))
 
 
 def open_design():
@@ -558,7 +455,6 @@ def open_design():
             listen_design,
             apply_voice,
             skip,
-            open_compare,
         )
     editor.w.deiconify()
     editor.w.lift()
@@ -584,7 +480,7 @@ def build():
         sample, \
         dropdown
     app = tk.Tk()
-    app.title("Muse 語音工作室   ·   雙引擎語氣控制")
+    app.title("Muse 語音工作室   ·   IndexTTS-2.5")
     bg = "#f2f5f8"
     ink = "#182944"
     muted = "#48627a"
@@ -665,20 +561,9 @@ def build():
     btn(head, "停止播放", skip)
     pause = btn(head, "暫停接收", toggle)
     btn(head, "設計新音色", open_design, True)
-    global engine_var
     engines = row(outer, 10)
-    label(engines, "聊天引擎  ", bold=True)
-    engine_var = var(options.current)
-    box = ttk.Combobox(
-        engines,
-        textvariable=engine_var,
-        values=[COSY, INDEX],
-        state="readonly",
-        width=16,
-    )
-    box.pack(side="left")
-    box.bind("<<ComboboxSelected>>", select_engine)
-    btn(engines, "引擎盲聽 A/B", open_compare, True)
+    label(engines, "IndexTTS-2.5  ·  本機朗讀", bold=True)
+    btn(engines, "選擇 IndexTTS 資料夾", locate)
     global last_tone
     last_tone = var("本句  —")
     r = row(outer, 7)
@@ -740,7 +625,7 @@ def build():
     label(r, variable=filename, color=muted)
     r = row(panel, 10)
     label(r, "錄音逐字稿", bold=True)
-    label(r, "    請照錄音內容填寫，限本人或已授權的聲音", muted, 9)
+    label(r, "    選填，限本人或已授權的聲音", muted, 9)
     script = tk.Text(
         panel,
         height=3,
@@ -761,7 +646,7 @@ def build():
 
     def adjust(value):
         n = round(float(value) * 20) / 20
-        if title.get() == "官方範例" and n != 1:
+        if title.get() == "尚未設定" and n != 1:
             title.set("自訂語速")
         speed.set(n)
         rate.set(f"{n:.2f}×")

@@ -29,9 +29,6 @@ class VoiceTests(unittest.TestCase):
             root = Path(name)
             src = root / "sample.wav"
             sf.write(src, np.zeros(48000), 24000)
-            (root / "voice.example.json").write_text(
-                json.dumps({"wav": "", "transcript": "example"})
-            )
             (root / "voice.json").write_text(
                 json.dumps({"wav": "sample.wav", "transcript": "test"})
             )
@@ -45,5 +42,5 @@ class VoiceTests(unittest.TestCase):
             self.assertEqual(restored.profiles["慢"].speed, 0.85)
             restored.current.validate(root, root)
             with self.assertRaises(ValueError):
-                restored.save("無效", Voice(restored.current.wav, "", 1))
+                restored.save("無效", Voice(restored.current.wav, "", 2))
             self.assertEqual(Library(root, root).name, "快")

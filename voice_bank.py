@@ -14,16 +14,16 @@ class Voice:
     speed: float = 1.0
 
     def source(self, base, engine):
-        return (
-            base / self.wav if self.wav else engine / "asset/zero_shot_prompt.wav"
-        ).resolve()
+        if not self.wav:
+            raise ValueError("請先選取 WAV 或設計新音色。")
+        return (base / self.wav).resolve()
 
     def validate(self, base, engine):
         import soundfile as sf
 
         ref = self.source(base, engine)
-        if not self.transcript.strip() or len(self.transcript) > 500:
-            raise ValueError("請輸入 1 到 500 字的參考錄音逐字稿。")
+        if len(self.transcript) > 500:
+            raise ValueError("逐字稿最多 500 字。")
         if not 0.7 <= self.speed <= 1.5:
             raise ValueError("語速須介於 0.70 與 1.50 倍。")
         if not ref.is_file():
@@ -43,11 +43,9 @@ class Library:
     def __init__(self, base, engine):
         self.base, self.engine = base, engine
         self.path = base / "voice.json"
-        self.default = Voice(
-            **json.loads((base / "voice.example.json").read_text("utf-8-sig"))
-        )
-        self.profiles = {"官方範例": self.default}
-        self.name = "官方範例"
+        self.default = Voice("", "")
+        self.profiles = {}
+        self.name = "尚未設定"
         self.warning = ""
         if self.path.exists():
             try:
@@ -57,23 +55,22 @@ class Library:
                 profiles[active] = Voice(
                     data["wav"], data["transcript"], data.get("speed", 1.0)
                 )
-                self.profiles.update(profiles)
+                self.profiles.update({n: p for n, p in profiles.items() if p.wav})
                 self.name = active
                 self.current.validate(base, engine)
             except Exception as e:
-                self.name = "官方範例"
-                self.profiles["官方範例"] = self.default
-                self.warning = f"無法載入原設定，已回到範例。{e}"
+                self.name = "尚未設定"
+                self.warning = f"無法載入原設定，請選擇音色。{e}"
 
     @property
     def current(self):
-        return self.profiles[self.name]
+        return self.profiles.get(self.name, self.default)
 
     def save(self, name, voice):
         name = name.strip()
         if not 1 <= len(name) <= 36:
             raise ValueError("音色名稱請輸入 1 至 36 字。")
-        if name == "官方範例" and voice != self.default:
+        if name == "尚未設定":
             raise ValueError("請為自訂音色取一個新名稱。")
         voice.validate(self.base, self.engine)
         if voice.wav:

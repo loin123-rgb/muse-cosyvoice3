@@ -14,7 +14,7 @@ from voice_bank import Voice, atomic_write
 
 
 class Editor:
-    def __init__(self, app, base, cache, listen, save, stop, compare):
+    def __init__(self, app, base, cache, listen, save, stop):
         self.listen, self.commit = listen, save
         self.settings = base / "design.local.json"
         self.cache = Path(cache)
@@ -170,11 +170,6 @@ class Editor:
         self.chat = button(r, "聽 Muse 效果", lambda: self.play(True), True)
         self.raw = button(r, "聽設計原音", lambda: self.play(False))
         button(r, "停止播放", stop)
-        self.compare = button(
-            r,
-            "引擎盲聽 A/B",
-            lambda: compare(self.profile(), self.name.get(), self.test.get()),
-        )
         r = row(f, 11)
         label(r, "音色名稱", bold=True)
         self.save = button(r, "存入音色庫並套用", self.store, True)
@@ -301,7 +296,6 @@ class Editor:
             b.config(state="disabled" if self.busy else "normal")
         for b in [
             self.raw,
-            self.compare,
             self.chat,
             self.save,
             self.a,
@@ -348,7 +342,7 @@ class Editor:
             self.msg.set(
                 "已排入試聽   ·   "
                 + self.tag.get()
-                + ("   ·   目前引擎聊天效果" if chat else "   ·   Qwen 設計原音")
+                + ("   ·   IndexTTS 聊天效果" if chat else "   ·   Qwen 設計原音")
             )
         except Exception as exc:
             self.error(exc)

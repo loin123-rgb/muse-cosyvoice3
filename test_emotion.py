@@ -21,7 +21,6 @@ class TestEmotion(unittest.TestCase):
             self.assertEqual(tone.name, mood)
             self.assertEqual(len(tone.vector()), 8)
             self.assertTrue(0 < sum(tone.vector()) <= 0.8)
-            self.assertTrue(tone.instruction().endswith("<|endofprompt|>"))
         self.assertEqual(Control().resolve("[筆記]這是標題")[0], "[筆記]這是標題")
         self.assertEqual(list(sentences("[開心]", Control())), [])
 

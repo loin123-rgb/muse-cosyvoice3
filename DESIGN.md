@@ -2,7 +2,7 @@
 
 [回主頁](README.md) · [匯入 WAV、語速與音色庫](VOICE.md)
 
-**想聽同一個音色在兩個引擎的差別？** 選好一版後按 [引擎盲聽 A/B](ENGINES.md)。雙音色盲聽則用來挑選 Qwen 樣本。
+使用雙音色盲聽挑選 Qwen 樣本，接著用 IndexTTS-2.5 試讀聊天台詞。
 
 不用提供任何錄音。Qwen3-TTS VoiceDesign 依描述製作一段聲音樣本，目前選定的聊天引擎參考這段聲音，朗讀 Muse 的新回覆。設計時會載入額外模型，生成完畢便釋放。正常聊天不需要再次載入 Qwen。
 
@@ -45,8 +45,8 @@
 兩個引擎使用不同版本的 Transformers，請分開安裝。以下 PowerShell 範例適用於 Python 3.12 和支援 CUDA 12.8 的 NVIDIA 環境。請在主程式專案根目錄執行。
 
 ~~~powershell
-py -3.12 -m venv .qwen-runtime.venv
-$q = ".qwen-runtime.venvScriptspython.exe"
+py -3.12 -m venv ./qwen-runtime/.venv
+$q = "./qwen-runtime/.venv/Scripts/python.exe"
 & $q -m pip install --upgrade pip
 & $q -m pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 & $q -m pip install qwen-tts==0.1.1 soundfile "huggingface-hub<1"
@@ -54,7 +54,7 @@ $q = ".qwen-runtime.venvScriptspython.exe"
 & $q -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign', local_dir='qwen-runtime/models/VoiceDesign-1.7B')"
 ~~~
 
-開啟工作室後會預設尋找 qwen-runtime。已指定其他路徑時可重選。若使用舊版 CosyVoice 環境，也請在主程式的 Python 安裝 soxr 及 av==16.1.0。
+開啟工作室後會預設尋找 qwen-runtime。已指定其他路徑時可重選。
 
 ### 排錯
 

@@ -8,9 +8,6 @@ import subprocess
 import threading
 from pathlib import Path
 
-COSY = "CosyVoice 3"
-INDEX = "IndexTTS-2.5"
-
 
 def validate(root):
     for name in (
