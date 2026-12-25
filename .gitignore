@@ -21,3 +21,5 @@ local_voice.py
 voice.*.tmp
 design.local.json
 qwen-runtime/
+engines.local.json
+index-runtime/

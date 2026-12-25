@@ -14,7 +14,7 @@ from voice_bank import Voice, atomic_write
 
 
 class Editor:
-    def __init__(self, app, base, cache, listen, save, stop):
+    def __init__(self, app, base, cache, listen, save, stop, compare):
         self.listen, self.commit = listen, save
         self.settings = base / "design.local.json"
         self.cache = Path(cache)
@@ -153,7 +153,7 @@ class Editor:
         entry(r, self.script)
         r = row(f, 9)
         self.go = button(r, "生成一版", lambda: self.start(False), True)
-        self.ab = button(r, "同句盲聽 A/B", lambda: self.start(True))
+        self.ab = button(r, "雙音色盲聽", lambda: self.start(True))
         label(r, "改風格需重新生成。音高可直接微調。", size=9)
         f = block("white")
         r = row(f)
@@ -170,7 +170,11 @@ class Editor:
         self.chat = button(r, "聽 Muse 效果", lambda: self.play(True), True)
         self.raw = button(r, "聽設計原音", lambda: self.play(False))
         button(r, "停止播放", stop)
-        label(r, "聊天音色以 Muse 效果為準", size=9)
+        self.compare = button(
+            r,
+            "引擎盲聽 A/B",
+            lambda: compare(self.profile(), self.name.get(), self.test.get()),
+        )
         r = row(f, 11)
         label(r, "音色名稱", bold=True)
         self.save = button(r, "存入音色庫並套用", self.store, True)
@@ -295,7 +299,15 @@ class Editor:
     def refresh(self):
         for b in [self.go, self.ab]:
             b.config(state="disabled" if self.busy else "normal")
-        for b in [self.raw, self.chat, self.save, self.a, self.b, self.reveal]:
+        for b in [
+            self.raw,
+            self.compare,
+            self.chat,
+            self.save,
+            self.a,
+            self.b,
+            self.reveal,
+        ]:
             available = self.files and not self.busy
             if b in [self.b, self.a]:
                 available = available and len(self.files) == 2
@@ -336,7 +348,7 @@ class Editor:
             self.msg.set(
                 "已排入試聽   ·   "
                 + self.tag.get()
-                + ("   ·   CosyVoice 聊天效果" if chat else "   ·   Qwen 設計原音")
+                + ("   ·   目前引擎聊天效果" if chat else "   ·   Qwen 設計原音")
             )
         except Exception as exc:
             self.error(exc)

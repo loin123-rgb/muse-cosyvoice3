@@ -17,6 +17,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from types import SimpleNamespace
 
+from engine_panel import Options, Panel, compare
+from index_link import COSY, INDEX, Index
 from voice_bank import Library, Voice, tempo
 
 base = Path(__file__).resolve().parent
@@ -31,6 +33,8 @@ inbox.mkdir(exist_ok=True)
 v = SimpleNamespace()
 
 
+options = Options(base)
+index = Index()
 library = Library(base, engine)
 active = library.current
 
@@ -116,7 +120,9 @@ def watch():
                     continue
                 for line in re.findall(r".{1,110}(?:[。！？!?；]|$)|.{1,110}", text):
                     if re.search(r"[\u3400-\u9fffA-Za-z0-9]", line):
-                        jobs.put((epoch, line, time.perf_counter(), active))
+                        jobs.put(
+                            (epoch, line, time.perf_counter(), active, options.current)
+                        )
                         note("接收", f"{len(line)} 字")
         except (OSError, UnicodeError):
             pass
@@ -170,8 +176,15 @@ def audio():
             note("音訊錯誤", type(e).__name__)
 
 
-def synth(text, key, profile, warm=False):
-    t0 = time.perf_counter()
+def render(text, profile, name):
+    if name == INDEX:
+        yield from tempo(
+            index.chunks(
+                options.root, profile.source(base, engine), v.cc.convert(text)
+            ),
+            profile.speed,
+        )
+        return
     speaker = profile.source(base, engine)
     prompt = "You are a helpful assistant.<|endofprompt|>" + v.cc.convert(
         profile.transcript
@@ -196,8 +209,13 @@ def synth(text, key, profile, warm=False):
             if len(a):
                 yield a
 
+    yield from tempo(chunks(), profile.speed)
+
+
+def synth(text, key, profile, warm=False, name=COSY):
+    t0 = time.perf_counter()
     length = 0
-    for a in tempo(chunks(), profile.speed):
+    for a in render(text, profile, name):
         if key == epoch and not warm:
             pcm.put((key, a, length == 0, t0))
         length += len(a)
@@ -224,7 +242,43 @@ def worker():
         events.put(("error", str(e)))
         return
     while True:
-        key, line, arrived, profile = jobs.get()
+        try:
+            job = jobs.get(timeout=2)
+        except queue.Empty:
+            if index.process and options.current != INDEX:
+                index.close()
+            continue
+        if job[0] == "compare":
+            _, profile, text, reply, folder = job
+            try:
+                import torch
+
+                index.ensure(options.root)
+                # Prime both engines before measuring, with the same speaker.
+                for name in [COSY, INDEX]:
+                    for _ in render("早安，今天過得怎麼樣？", profile, name):
+                        pass
+                torch.cuda.reset_peak_memory_stats()
+                reply.put(
+                    compare(
+                        folder,
+                        profile,
+                        text,
+                        render,
+                        lambda name: (
+                            index.peak
+                            if name == INDEX
+                            else torch.cuda.max_memory_allocated()
+                        ),
+                    )
+                )
+            except Exception as exc:
+                reply.put(RuntimeError(str(exc)))
+            finally:
+                if options.current != INDEX:
+                    index.close()
+            continue
+        key, line, arrived, profile, name = job
         if key != epoch:
             continue
         try:
@@ -232,12 +286,16 @@ def worker():
                 import soundfile as sf
 
                 data, sr = sf.read(str(profile.source(base, engine)), dtype="float32")
-                if sr != 24000 or data.ndim != 1:
-                    raise ValueError("請使用 24 kHz 單聲道設計原音")
+                if data.ndim > 1:
+                    data = data.mean(axis=1)
+                if sr != 24000:
+                    import soxr
+
+                    data = soxr.resample(data, sr, 24000)
                 pcm.put((key, data, True, time.perf_counter()))
                 continue
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
-            synth(line, key, profile)
+            synth(line, key, profile, name=name)
         except Exception as e:
             note("合成失敗", type(e).__name__)
             events.put(("error", str(e)))
@@ -351,7 +409,7 @@ def preview():
             if not tmp.exists():
                 tmp.write_bytes(data)
             profile = Voice(str(tmp), profile.transcript, profile.speed)
-        jobs.put_nowait((epoch, text, time.perf_counter(), profile))
+        jobs.put_nowait((epoch, text, time.perf_counter(), profile, options.current))
         hint.set(f"試聽已排入佇列   ·   {profile.speed:.2f}×   ·   聊天設定未變更")
     except Exception as e:
         messagebox.showerror("無法試聽", str(e))
@@ -390,8 +448,69 @@ editor = None
 def listen_design(text, profile):
     if not ready or jobs.full():
         raise ValueError("請等語音工作室暖機完成或清空佇列。")
-    profile.validate(base, engine)
-    jobs.put_nowait((epoch, text, time.perf_counter(), profile))
+    # Generated playback clips can be shorter than a valid speaker prompt.
+    if text is not None:
+        profile.validate(base, engine)
+    jobs.put_nowait((epoch, text, time.perf_counter(), profile, options.current))
+
+
+panel = None
+
+
+def switch(name):
+    try:
+        options.set(name)
+        engine_var.set(name)
+        hint.set("新台詞使用 " + name + "。已排隊的語音沿用原引擎。")
+    except Exception:
+        engine_var.set(options.current)
+        raise
+
+
+def select_engine(event):
+    try:
+        switch(engine_var.get())
+    except Exception as exc:
+        messagebox.showerror("請在引擎盲聽設定模型", str(exc))
+
+
+def enqueue_compare(profile, text, reply, folder):
+    if not ready or jobs.full():
+        raise ValueError("請等接收器就緒後再比較。")
+    import shutil
+
+    frozen = folder / "reference.wav"
+    shutil.copyfile(profile.source(base, engine), frozen)
+    jobs.put_nowait(
+        (
+            "compare",
+            Voice(str(frozen), profile.transcript, profile.speed),
+            text,
+            reply,
+            folder,
+        )
+    )
+
+
+def open_compare(profile=None, name=None, text=None):
+    global panel
+    try:
+        profile = profile or draft()
+        profile.validate(base, engine)
+        if panel is None:
+            panel = Panel(
+                app,
+                options,
+                preview_folder.name,
+                enqueue_compare,
+                listen_design,
+                switch,
+                apply_voice,
+                skip,
+            )
+        panel.show(profile, name or title.get(), text or sample.get())
+    except Exception as exc:
+        messagebox.showerror("引擎盲聽", str(exc))
 
 
 def open_design():
@@ -400,7 +519,13 @@ def open_design():
 
     if editor is None:
         editor = Editor(
-            app, base, preview_folder.name, listen_design, apply_voice, skip
+            app,
+            base,
+            preview_folder.name,
+            listen_design,
+            apply_voice,
+            skip,
+            open_compare,
         )
     editor.w.deiconify()
     editor.w.lift()
@@ -426,7 +551,7 @@ def build():
         sample, \
         dropdown
     app = tk.Tk()
-    app.title("Muse 語音工作室   ·   CosyVoice 3")
+    app.title("Muse 語音工作室   ·   雙引擎")
     bg = "#f2f5f8"
     ink = "#182944"
     muted = "#48627a"
@@ -507,6 +632,20 @@ def build():
     btn(head, "停止播放", skip)
     pause = btn(head, "暫停接收", toggle)
     btn(head, "設計新音色", open_design, True)
+    global engine_var
+    engines = row(outer, 10)
+    label(engines, "聊天引擎  ", bold=True)
+    engine_var = var(options.current)
+    box = ttk.Combobox(
+        engines,
+        textvariable=engine_var,
+        values=[COSY, INDEX],
+        state="readonly",
+        width=16,
+    )
+    box.pack(side="left")
+    box.bind("<<ComboboxSelected>>", select_engine)
+    btn(engines, "引擎盲聽 A/B", open_compare, True)
     state = row(outer, 5)
     label(state, variable=summary, color=accent, bold=True)
     label(state, "     ")
