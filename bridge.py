@@ -1,43 +1,46 @@
 """Muse file inbox -> CosyVoice 3 -> Windows default audio. No network listener."""
 
-import os, sys, time, re, threading, queue, logging, ctypes, datetime, stat
-from pathlib import Path
+import ctypes
+import datetime
+import hashlib
+import logging
+import os
+import queue
+import re
+import stat
+import sys
+import tempfile
+import threading
+import time
 import tkinter as tk
-from tkinter import ttk
-import json
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 from types import SimpleNamespace
 
+from voice_bank import Library, Voice, tempo
+
 base = Path(__file__).resolve().parent
-engine = Path(os.getenv("COSYVOICE_ROOT", base / "engine")).resolve()
+engine = Path(
+    os.getenv(
+        "COSYVOICE_ROOT",
+        (base if (base / "cosyvoice/cli").is_dir() else base / "engine"),
+    )
+).resolve()
 inbox = base / "inbox"
 inbox.mkdir(exist_ok=True)
 v = SimpleNamespace()
 
 
-def load_profile():
-    config = base / "voice.json"
-    if not config.exists():
-        config = base / "voice.example.json"
-    settings = json.loads(config.read_text("utf-8-sig"))
-    voice = settings["wav"]
-    ref = base / voice if voice else engine / "asset/zero_shot_prompt.wav"
-    script = settings["transcript"].strip()
-    if not script or not ref.is_file():
-        raise ValueError("請檢查參考錄音和逐字稿")
-    import soundfile as sf
-
-    info = sf.info(str(ref))
-    if not 1 <= info.duration <= 30 or info.samplerate < 16000:
-        raise ValueError("參考錄音須為 1 至 30 秒，取樣率至少 16 kHz")
-    return ref, script
+library = Library(base, engine)
+active = library.current
 
 
 def init():
     sys.path[:0] = [str(engine), str(engine / "third_party/Matcha-TTS")]
     os.environ["HF_HUB_OFFLINE"] = "1"
     import torch
-    from opencc import OpenCC
     from cosyvoice.cli.cosyvoice import AutoModel
+    from opencc import OpenCC
 
     if not torch.cuda.is_available():
         raise RuntimeError("請檢查 NVIDIA 驅動與 CUDA 版 PyTorch")
@@ -53,7 +56,7 @@ if sys.stderr is None:
 logging.disable(logging.CRITICAL)
 events = queue.Queue()
 jobs = queue.Queue(maxsize=32)
-pcm = queue.Queue(maxsize=50)
+pcm = queue.Queue(maxsize=320)
 epoch = 0
 paused = False
 ready = False
@@ -113,7 +116,7 @@ def watch():
                     continue
                 for line in re.findall(r".{1,110}(?:[。！？!?；]|$)|.{1,110}", text):
                     if re.search(r"[\u3400-\u9fffA-Za-z0-9]", line):
-                        jobs.put((epoch, line, time.perf_counter()))
+                        jobs.put((epoch, line, time.perf_counter(), active))
                         note("接收", f"{len(line)} 字")
         except (OSError, UnicodeError):
             pass
@@ -124,6 +127,8 @@ def audio():
     import sounddevice as sd
 
     stream = None
+    current = None
+    last = 0.0
     while True:
         try:
             try:
@@ -165,21 +170,34 @@ def audio():
             note("音訊錯誤", type(e).__name__)
 
 
-def synth(text, key, warm=False):
+def synth(text, key, profile, warm=False):
     t0 = time.perf_counter()
+    speaker = profile.source(base, engine)
+    prompt = "You are a helpful assistant.<|endofprompt|>" + v.cc.convert(
+        profile.transcript
+    )
+    cache_key = (speaker, speaker.stat().st_mtime_ns, prompt)
+    if getattr(v, "cached", None) != cache_key:
+        profile.validate(base, engine)
+        v.model.add_zero_shot_spk(prompt, str(speaker), "voice")
+        v.cached = cache_key
     v.model.model.token_hop_len = 25
+
+    def chunks():
+        for packet in v.model.inference_zero_shot(
+            v.cc.convert(text),
+            prompt,
+            str(speaker),
+            zero_shot_spk_id="voice",
+            stream=True,
+            text_frontend=False,
+        ):
+            a = packet["tts_speech"].flatten().cpu().float().contiguous().numpy()
+            if len(a):
+                yield a
+
     length = 0
-    for packet in v.model.inference_zero_shot(
-        v.cc.convert(text),
-        prompt,
-        str(speaker),
-        zero_shot_spk_id="voice",
-        stream=True,
-        text_frontend=False,
-    ):
-        a = packet["tts_speech"].flatten().cpu().float().contiguous().numpy()
-        if not len(a):
-            continue
+    for a in tempo(chunks(), profile.speed):
         if key == epoch and not warm:
             pcm.put((key, a, length == 0, t0))
         length += len(a)
@@ -193,33 +211,28 @@ def synth(text, key, warm=False):
 
 
 def worker():
-    global prompt, ready, speaker
+    global ready
     try:
         note("正在載入模型")
-        speaker, transcript = load_profile()
         init()
-        prompt = "You are a helpful assistant.<|endofprompt|>" + v.cc.convert(
-            transcript
-        )
-        v.model.add_zero_shot_spk(prompt, str(speaker), "voice")
-        note("本機音色暖機中")
-        synth("早安，今天想先做什麼呢？", 0, True)
+        note("正在暖機")
+        synth("早安，今天想先做什麼呢？", 0, active, True)
         ready = True
         note("已就緒", "等待 Muse 新台詞")
     except Exception as e:
         note("啟動失敗", type(e).__name__)
-        if sys.stderr:
-            print(str(e), file=sys.stderr)
+        events.put(("error", str(e)))
         return
     while True:
-        key, line, arrived = jobs.get()
+        key, line, arrived, profile = jobs.get()
         if key != epoch:
             continue
         try:
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
-            synth(line, key)
+            synth(line, key, profile)
         except Exception as e:
             note("合成失敗", type(e).__name__)
+            events.put(("error", str(e)))
         finally:
             line = ""
 
@@ -242,14 +255,304 @@ def toggle():
 def pump():
     while not events.empty():
         k, t = events.get()
+        if k == "error":
+            messagebox.showerror("語音服務", t[:450])
+            continue
         status.set(k + "   " + t)
         if k == "接收":
             count.set(count.get() + 1)
+    preview_btn.config(state="normal" if ready else "disabled")
     summary.set(
-        ("暫停中" if paused else ("接收中" if ready else "準備中"))
-        + f"    /    已收 {count.get()} 句"
+        ("暫停中" if paused else "接收中" if ready else "準備中")
+        + f"   ·   {count.get()} 句"
     )
-    app.after(140, pump)
+    app.after(130, pump)
+
+
+def draft():
+    return Voice(filevar.get(), script.get("1.0", "end").strip(), round(speed.get(), 2))
+
+
+def show_source():
+    profile = draft()
+    src = profile.source(base, engine)
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(src))
+        filename.set(
+            f"{src.name[:28] if len(src.name) <= 28 else src.name[:14] + '…' + src.name[-10:]}   ·   {info.duration:.1f} 秒   ·   {info.samplerate / 1000:g} kHz"
+        )
+    except Exception:
+        filename.set("無法讀取，請重新選擇 WAV")
+
+
+def load(name):
+    profile = library.profiles[name]
+    selected.set(name)
+    title.set(name)
+    filevar.set(profile.wav)
+    script.delete("1.0", "end")
+    script.insert("1.0", profile.transcript)
+    speed.set(profile.speed)
+    rate.set(f"{profile.speed:.2f}×")
+    show_source()
+    hint.set("試聽只使用目前設定。儲存後會套用到新收到的台詞。")
+
+
+def choose():
+    f = filedialog.askopenfilename(
+        title="選擇有使用權的參考錄音", filetypes=[("WAV 音訊", "*.wav")]
+    )
+    if not f:
+        return
+    try:
+        Voice(f, "音檔檢查").validate(base, engine)
+    except Exception as e:
+        messagebox.showerror("無法匯入", str(e))
+        return
+    filevar.set(f)
+    title.set(Path(f).stem[:36])
+    selected.set("")
+    script.delete("1.0", "end")
+    script.focus_set()
+    show_source()
+    hint.set("請填入錄音實際說的內容，再試聽或儲存。")
+
+
+preview_folder = tempfile.TemporaryDirectory(prefix="muse-preview-")
+
+
+def preview():
+    try:
+        profile = draft()
+        profile.validate(base, engine)
+        text = sample.get().strip()
+        if not 1 <= len(text) <= 110:
+            raise ValueError("試聽文字限 1 到 110 字。")
+        if not ready or jobs.full():
+            raise ValueError("請稍候，模型或佇列尚未就緒。")
+        if profile.wav:
+            src = profile.source(base, engine)
+            if src.stat().st_size > 64 * 1024**2:
+                raise ValueError("請選 64 MB 以下的 WAV。")
+            data = src.read_bytes()
+            tmp = Path(preview_folder.name) / (
+                hashlib.sha256(data).hexdigest() + ".wav"
+            )
+            if not tmp.exists():
+                tmp.write_bytes(data)
+            profile = Voice(str(tmp), profile.transcript, profile.speed)
+        jobs.put_nowait((epoch, text, time.perf_counter(), profile))
+        hint.set(f"試聽已排入佇列   ·   {profile.speed:.2f}×   ·   聊天設定未變更")
+    except Exception as e:
+        messagebox.showerror("無法試聽", str(e))
+
+
+def save():
+    global active
+    name = title.get().strip()
+    profile = draft()
+    try:
+        profile.validate(base, engine)
+        if (
+            name in library.profiles
+            and profile != library.profiles[name]
+            and name != "官方範例"
+        ):
+            if not messagebox.askyesno(
+                "更新音色", f"要更新「{name}」嗎？想保留舊版可先換個名稱。"
+            ):
+                return
+        active = library.save(name, profile)
+        dropdown.config(values=list(library.profiles))
+        load(name)
+        using.set(f"使用中    {name}    ·    {active.speed:.2f}×")
+        hint.set("已儲存並套用。重新開啟時會沿用這組音色。")
+    except Exception as e:
+        messagebox.showerror("無法儲存", str(e))
+
+
+def build():
+    global \
+        app, \
+        status, \
+        count, \
+        summary, \
+        preview_btn, \
+        pause, \
+        using, \
+        selected, \
+        title, \
+        filevar, \
+        script, \
+        speed, \
+        rate, \
+        filename, \
+        hint, \
+        sample, \
+        dropdown
+    app = tk.Tk()
+    app.title("Muse 語音工作室   ·   CosyVoice 3")
+    bg = "#f2f5f8"
+    ink = "#182944"
+    muted = "#48627a"
+    accent = "#11675e"
+    app.configure(bg=bg)
+    face = "Microsoft JhengHei UI"
+    app.option_add("*Font", (face, 10))
+    style = ttk.Style(app)
+    style.theme_use("clam")
+    style.configure("TEntry", padding=7, fieldbackground="white", bordercolor="#cad6df")
+    style.configure("TCombobox", padding=6, fieldbackground="white")
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", "white")],
+        foreground=[("readonly", ink)],
+    )
+    style.configure(
+        "TButton",
+        font=(face, 10, "bold"),
+        padding=(11, 7),
+        background="#e4edf2",
+        foreground=ink,
+        borderwidth=0,
+    )
+    style.map("TButton", background=[("active", "#d4e2eb")])
+    style.configure("Primary.TButton", background=accent, foreground="white")
+    style.map("Primary.TButton", background=[("active", "#09564e")])
+    style.configure("TScale", background="white", troughcolor="#d5e6e6")
+
+    def var(s=""):
+        return tk.StringVar(value=s)
+
+    status = var("準備啟動")
+    count = tk.IntVar()
+    summary = var("準備中")
+    using = var(f"使用中    {library.name}    ·    {active.speed:.2f}×")
+    selected = var()
+    title = var()
+    filevar = var()
+    speed = tk.DoubleVar()
+    rate = var()
+    filename = var()
+    hint = var()
+    sample = var("早安，今天想先做什麼呢？")
+
+    def row(parent, top=0):
+        w = tk.Frame(parent, bg=parent["bg"])
+        w.pack(fill="x", pady=(top, 0))
+        return w
+
+    def label(parent, text="", color=ink, size=10, bold=False, variable=None):
+        w = tk.Label(
+            parent,
+            text=text,
+            textvariable=variable,
+            bg=parent["bg"],
+            fg=color,
+            font=(face, size, "bold" if bold else "normal"),
+            anchor="w",
+        )
+        w.pack(side="left")
+        return w
+
+    def btn(parent, text, fn, primary=False):
+        w = ttk.Button(
+            parent,
+            text=text,
+            command=fn,
+            style="Primary.TButton" if primary else "TButton",
+        )
+        w.pack(side="right", padx=(7, 0))
+        return w
+
+    outer = tk.Frame(app, bg=bg, padx=22, pady=16)
+    outer.pack(fill="both", expand=True)
+    head = row(outer)
+    label(head, "Muse 語音工作室", ink, 17, True)
+    btn(head, "停止播放", skip)
+    pause = btn(head, "暫停接收", toggle)
+    state = row(outer, 5)
+    label(state, variable=summary, color=accent, bold=True)
+    label(state, "     ")
+    label(state, variable=using, color=muted)
+    panel = tk.Frame(outer, bg="white", padx=18, pady=15)
+    panel.pack(fill="x", pady=(12, 0))
+    r = row(panel)
+    label(r, "音色庫", bold=True)
+    dropdown = ttk.Combobox(
+        r,
+        textvariable=selected,
+        values=list(library.profiles),
+        state="readonly",
+        width=17,
+    )
+    dropdown.pack(side="left", padx=(10, 18))
+    dropdown.bind("<<ComboboxSelected>>", lambda e: load(selected.get()))
+    label(r, "儲存名稱", bold=True)
+    ttk.Entry(r, textvariable=title, width=20).pack(
+        side="left", fill="x", expand=True, padx=(10, 0)
+    )
+    r = row(panel, 12)
+    label(r, "參考音檔", bold=True)
+    btn(r, "選取 WAV", choose)
+    label(r, "    ")
+    label(r, variable=filename, color=muted)
+    r = row(panel, 10)
+    label(r, "錄音逐字稿", bold=True)
+    label(r, "    請照錄音內容填寫，限本人或已授權的聲音", muted, 9)
+    script = tk.Text(
+        panel,
+        height=3,
+        width=50,
+        wrap="word",
+        relief="flat",
+        bg="#f4f7fa",
+        fg=ink,
+        padx=9,
+        pady=7,
+        highlightthickness=1,
+        highlightbackground="#d6e1e6",
+    )
+    script.pack(fill="x", pady=(6, 0))
+    r = row(panel, 12)
+    label(r, "語速", bold=True)
+    label(r, "    0.70×", muted, 9)
+
+    def adjust(value):
+        n = round(float(value) * 20) / 20
+        if title.get() == "官方範例" and n != 1:
+            title.set("自訂語速")
+        speed.set(n)
+        rate.set(f"{n:.2f}×")
+
+    btn(r, "原速", lambda: adjust(1))
+    tk.Label(
+        r, textvariable=rate, bg="white", fg=accent, font=(face, 12, "bold"), width=7
+    ).pack(side="right")
+    tk.Label(r, text="1.50×", bg="white", fg=muted, font=(face, 9)).pack(side="right")
+    ttk.Scale(r, variable=speed, from_=0.7, to=1.5, command=adjust).pack(
+        side="left", fill="x", expand=True, padx=10
+    )
+    r = row(panel, 13)
+    label(r, "試聽台詞", bold=True)
+    ttk.Entry(r, textvariable=sample).pack(
+        side="left", fill="x", expand=True, padx=(10, 0)
+    )
+    r = row(panel, 13)
+    btn(r, "儲存並套用", save, True)
+    preview_btn = btn(r, "試聽音色", preview)
+    label(r, "另存新音色時，請先修改名稱。", muted, 9)
+    label(row(outer, 10), variable=hint, color=accent)
+    label(row(outer, 4), variable=status, color=muted)
+    load(library.name)
+    app.update_idletasks()
+    app.minsize(max(640, app.winfo_reqwidth()), app.winfo_reqheight())
+    if library.warning:
+        app.after(100, lambda: messagebox.showwarning("音色設定", library.warning))
+    pump()
+    return app
 
 
 if __name__ == "__main__":
@@ -257,50 +560,9 @@ if __name__ == "__main__":
     kernel.CreateMutexW.restype = ctypes.c_void_p
     mutex = kernel.CreateMutexW(None, False, "Local\\MuseLocalVoicePublicV1")
     if ctypes.get_last_error() == 183:
-        sys.exit("語音服務已啟動")
-    app = tk.Tk()
-    app.title("本機  ·  Muse 語音")
-    app.geometry("480x255")
-    app.configure(bg="#f4f6fc")
-    app.resizable(False, False)
-    status = tk.StringVar()
-    count = tk.IntVar()
-    summary = tk.StringVar()
-
-    def label(**kw):
-        tk.Label(app, bg="#f4f6fc", fg="#153158", **kw).pack(
-            anchor="w", padx=22, pady=5
-        )
-
-    label(
-        text="本機    /    Muse × CosyVoice 3",
-        font=("Microsoft JhengHei UI", 16, "bold"),
-    )
-    label(textvariable=summary, font=("Microsoft JhengHei UI", 11))
-    label(textvariable=status, font=("Microsoft JhengHei UI", 10))
-    bar = tk.Frame(app, bg="#f4f6fc")
-    bar.pack(pady=14)
-
-    def button(title, fn):
-        b = ttk.Button(bar, text=title, command=fn, width=15)
-        b.pack(side="left", padx=4)
-        return b
-
-    button(
-        "試聽音色",
-        lambda: (
-            jobs.put_nowait((epoch, "早安，今天想先做什麼呢？", time.perf_counter()))
-            if ready and not paused and not jobs.full()
-            else None
-        ),
-    )
-    button("停止播放", skip)
-    pause = button("暫停接收", toggle)
-    label(
-        text="請保持此視窗開啟。關閉後即停止接收與播放。",
-        font=("Microsoft JhengHei UI", 10),
-    )
+        messagebox.showinfo("Muse", "語音工作室已在執行中。")
+        sys.exit()
+    build()
     for fn in (watch, audio, worker):
         threading.Thread(target=fn, daemon=True).start()
-    pump()
     app.mainloop()

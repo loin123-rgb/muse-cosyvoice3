@@ -2,7 +2,7 @@
 
 在 Muse 的專用副聊天室打字，讓電腦用你選的音色朗讀回覆。第一句有音訊就能播放，下一句可以同時合成。適合想換掉 Koneko、保留文字聊天，或想試不同中文聲線的人。
 
-**[調整音色與語氣](VOICE.md)** · [安裝](#install) · [貼給 Muse 的設定](#muse) · [排錯](#fix)
+**[用圖形介面切換音色與語速](VOICE.md)** · [安裝](#install) · [貼給 Muse 的設定](#muse) · [排錯](#fix)
 
 > 這是非官方的 Windows 本機工具，沒有更動 Muse 內建通話、麥克風或其他聊天室。Muse 必須能在已連線的電腦建立文字檔。語音在本機生成，聊天本身仍經過 Muse。請先用不含個資的句子測試。
 
@@ -14,6 +14,8 @@ Muse 副聊天室 → 每句一個 UTF-8 文字檔 → 本機 CosyVoice 3 → Wi
 
 <a id="install"></a>
 ## 1. 安裝並試聽
+
+**從前一版更新**　先關閉舊版，在專案目錄執行 `git pull --ff-only`，接著用執行接收器的 Python 安裝 `av==16.1.0`。使用本專案虛擬環境時，執行 `.\.venv\Scripts\python.exe -m pip install av==16.1.0`。原有單音色設定可以繼續使用。
 
 先準備 Windows、Git、Python 3.12 x64（含 Tkinter 和 py 啟動器）、可執行 CUDA 12.8 版 PyTorch 的 NVIDIA 顯示卡與驅動，並預留模型及套件的下載空間。下列命令在 PowerShell 依序執行，任何一步失敗請先停下來看錯誤。
 
@@ -39,10 +41,11 @@ $python = ".\.venv\Scripts\python.exe"
 
 ### 已有可用的 CosyVoice 3 環境
 
-如果已經有相同版本的 CosyVoice，且根目錄有 `model/cosyvoice3.yaml`、`asset/zero_shot_prompt.wav` 和 `third_party/Matcha-TTS`，可以跳過重複下載。在本專案目錄執行下列命令，把範例路徑換成現有引擎位置。這種方式每次都用這兩行啟動。
+如果已經有相同版本的 CosyVoice，且根目錄有 `model/cosyvoice3.yaml`、`asset/zero_shot_prompt.wav` 和 `third_party/Matcha-TTS`，可以跳過重複下載。在本專案目錄執行下列命令，把範例路徑換成現有引擎位置。安裝套件那一行只需執行一次。
 
 ```powershell
 $env:COSYVOICE_ROOT = "D:\Example\CosyVoice3"
+& "$env:COSYVOICE_ROOT\.venv\Scripts\python.exe" -m pip install av==16.1.0 sounddevice opencc-python-reimplemented
 & "$env:COSYVOICE_ROOT\.venv\Scripts\python.exe" -X utf8 .\bridge.py
 ```
 
