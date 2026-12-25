@@ -228,6 +228,14 @@ def worker():
         if key != epoch:
             continue
         try:
+            if line is None:
+                import soundfile as sf
+
+                data, sr = sf.read(str(profile.source(base, engine)), dtype="float32")
+                if sr != 24000 or data.ndim != 1:
+                    raise ValueError("請使用 24 kHz 單聲道設計原音")
+                pcm.put((key, data, True, time.perf_counter()))
+                continue
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
             synth(line, key, profile)
         except Exception as e:
@@ -350,9 +358,11 @@ def preview():
 
 
 def save():
+    return apply_voice(title.get().strip(), draft())
+
+
+def apply_voice(name, profile):
     global active
-    name = title.get().strip()
-    profile = draft()
     try:
         profile.validate(base, engine)
         if (
@@ -369,8 +379,31 @@ def save():
         load(name)
         using.set(f"使用中    {name}    ·    {active.speed:.2f}×")
         hint.set("已儲存並套用。重新開啟時會沿用這組音色。")
+        return True
     except Exception as e:
         messagebox.showerror("無法儲存", str(e))
+
+
+editor = None
+
+
+def listen_design(text, profile):
+    if not ready or jobs.full():
+        raise ValueError("請等語音工作室暖機完成或清空佇列。")
+    profile.validate(base, engine)
+    jobs.put_nowait((epoch, text, time.perf_counter(), profile))
+
+
+def open_design():
+    global editor
+    from designer import Editor
+
+    if editor is None:
+        editor = Editor(
+            app, base, preview_folder.name, listen_design, apply_voice, skip
+        )
+    editor.w.deiconify()
+    editor.w.lift()
 
 
 def build():
@@ -473,6 +506,7 @@ def build():
     label(head, "Muse 語音工作室", ink, 17, True)
     btn(head, "停止播放", skip)
     pause = btn(head, "暫停接收", toggle)
+    btn(head, "設計新音色", open_design, True)
     state = row(outer, 5)
     label(state, variable=summary, color=accent, bold=True)
     label(state, "     ")

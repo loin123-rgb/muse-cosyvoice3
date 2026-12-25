@@ -19,3 +19,5 @@ muse_bridge.py
 local_voice.py
 *.bak
 voice.*.tmp
+design.local.json
+qwen-runtime/
