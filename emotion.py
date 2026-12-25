@@ -34,7 +34,7 @@ RULES = [
     ("驚喜", r"真的嗎|居然|沒想到|哇[！!嗚]|驚喜|😲"),
     ("開心", r"太好了|太棒|好耶|恭喜|哈哈|好開心|真開心|成功了|好高興|🥳|😄|🎉"),
 ]
-TAG = re.compile(r"^\s*(?:\[([^\]]{1,4})\]|【([^】]{1,4})】)\s*")
+TAG = re.compile(r"^\s*(?:\[([^\]]{1,24})\]|【([^】]{1,24})】)\s*")
 MODES = (AUTO, PLAIN, *STYLES)
 
 
@@ -59,18 +59,29 @@ class Control:
     def resolve(self, text):
         text = text.strip()
         tag = None
+        strength = None
         while m := TAG.match(text):
-            value = m[1] or m[2]
+            value, _, number = (m[1] or m[2]).replace("：", ":").partition(":")
+            value = value.strip()
+            number = number.strip().rstrip("%％").strip()
             if value not in MODES:
                 break
             tag = value
+            strength = (
+                min(100, max(0, int(number)))
+                if re.fullmatch(r"[+-]?\d{1,6}", number)
+                else None
+            )
             text = text[m.end() :].strip()
         mood = self.mode
         if mood == AUTO:
             mood = tag or AUTO
         if mood == AUTO:
             mood = next((name for name, pat in RULES if re.search(pat, text)), PLAIN)
-        return text, Tone(mood if self.level else PLAIN, self.level)
+        level = self.level
+        if self.mode == AUTO and level and strength is not None:
+            level = strength
+        return text, Tone(mood, level) if level and mood != PLAIN else Tone()
 
 
 @dataclass(frozen=True)
@@ -90,3 +101,10 @@ def sentences(text, control):
             line = clean[i : i + 110].strip()
             if re.search(r"[\u3400-\u9fffA-Za-z0-9]", line):
                 yield line, tone
+
+
+def muse_prompt(inbox):
+    return f"""只在這個副聊天室使用本機語音。請依對話上下文和你的角色，為每一句回覆選擇語氣和 0–100 的整數強度。每句分開判斷，不要每次用相同強度。
+只使用已連線電腦的檔案工具，在 {inbox} 每句建立一個 UTF-8 純文字檔，命名 mochi-YYYYMMDDHHmmss-01.txt，使用實際時間，後續依序 -02、-03，不覆蓋舊檔。想好一句就寫一句。
+檔案內容格式為 [語氣:強度]台詞。可用 {"、".join(MODES[1:])}。平常可用 [自然:0]，輕微情緒 20–40，一般 41–70，強烈 71–100。例如 [溫柔:40]不用急，我在這裡陪你。每檔只放一句自己的口語台詞，不放我的訊息、私人資訊、程式碼或網址。
+聊天室只顯示相同台詞，不顯示標記、路徑或檔名。不使用內建語音或語音附件。若無法寫入請告訴我，不執行其他程式或修改權限。"""

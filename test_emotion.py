@@ -49,3 +49,28 @@ class TestEmotion(unittest.TestCase):
         self.assertEqual(
             [(len(line), t.name) for line, t in result], [(110, "開心"), (90, "開心")]
         )
+
+    def test_sentence_levels(self):
+        cues = list(
+            sentences(
+                "[溫柔:40]我在這裡。【開心：８５％】沒問題！[委屈:0]你來了。晚安。",
+                Control(),
+            )
+        )
+        self.assertEqual(
+            [(line, t.name, t.level) for line, t in cues],
+            [
+                ("我在這裡。", "溫柔", 40),
+                ("沒問題！", "開心", 85),
+                ("你來了。", "自然", 0),
+                ("晚安。", "耳語", 65),
+            ],
+        )
+
+    def test_level_policy(self):
+        self.assertEqual(Control("生氣", 33).resolve("[開心:90]嗨")[1].level, 33)
+        self.assertIsNone(Control("自動", 0).resolve("[開心:90]嗨")[1].vector())
+        self.assertEqual(Control().resolve("[開心:105]嗨")[1].level, 100)
+        self.assertEqual(Control().resolve("[開心:abc]嗨")[0], "嗨")
+        self.assertEqual(Control().resolve("[開心:abc]嗨")[1].level, 65)
+        self.assertEqual(Control().resolve("[開心:50]嗨")[1].vector()[0], 0.34)

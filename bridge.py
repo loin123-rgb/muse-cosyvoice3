@@ -18,7 +18,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from types import SimpleNamespace
 
-from emotion import MODES, Control, Tone, sentences
+from emotion import MODES, Control, Tone, muse_prompt, sentences
 from index_link import Index, validate
 from voice_bank import Library, Voice, atomic_write, tempo
 
@@ -241,7 +241,7 @@ def worker():
                 pcm.put((key, data, True, time.perf_counter()))
                 continue
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
-            events.put(("語氣", tone.name))
+            note("語氣", f"{tone.name} {tone.level}%")
             synth(line, key, profile, tone=tone)
         except Exception as e:
             note("合成失敗", type(e).__name__)
@@ -407,12 +407,13 @@ editor = None
 
 
 def queue_preview(text, profile):
-    tone = Tone()
-    if text is not None:
-        text, tone = control.resolve(text)
-        if not text:
-            raise ValueError("請在情緒標記後輸入台詞。")
-    jobs.put_nowait((epoch, text, time.perf_counter(), profile, tone))
+    parts = list(sentences(text, control)) if text is not None else [(None, Tone())]
+    if not parts:
+        raise ValueError("請在情緒標記後輸入台詞。")
+    if len(parts) > jobs.maxsize - jobs.qsize():
+        raise ValueError("試聽佇列已滿。")
+    for line, tone in parts:
+        jobs.put_nowait((epoch, line, time.perf_counter(), profile, tone))
 
 
 def listen_design(text, profile):
@@ -564,6 +565,13 @@ def build():
     engines = row(outer, 10)
     label(engines, "IndexTTS-2.5  ·  本機朗讀", bold=True)
     btn(engines, "選擇 IndexTTS 資料夾", locate)
+
+    def copy_prompt():
+        app.clipboard_clear()
+        app.clipboard_append(muse_prompt(inbox))
+        hint.set("已複製，請貼到 Muse 語音副聊天室。聊天語氣請選自動，強度大於 0。")
+
+    btn(engines, "複製 Muse 指令", copy_prompt, True)
     global last_tone
     last_tone = var("本句  —")
     r = row(outer, 7)
@@ -590,7 +598,7 @@ def build():
         if pending:
             app.after_cancel(pending)
         pending = app.after(220, persist)
-        hint.set("自動會依每句台詞判斷。選自然或將強度設為 0 可關閉。")
+        hint.set("自動優先採用 Muse 指定的強度，滑桿為預設值。0 可關閉情緒。")
 
     mood.bind("<<ComboboxSelected>>", adjust_tone)
     ttk.Scale(r, variable=level, from_=0, to=100, command=adjust_tone).pack(
