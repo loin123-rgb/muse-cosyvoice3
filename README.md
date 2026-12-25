@@ -2,7 +2,7 @@
 
 在 Muse 的專用副聊天室打字，讓電腦用你選的音色朗讀回覆。第一句有音訊就能播放，下一句可以同時合成。適合想換掉 Koneko、保留文字聊天，或想試不同中文聲線的人。
 
-**[同音色比較 CosyVoice 3 和 IndexTTS-2.5](ENGINES.md)** · **[免錄音設計新聲線與 A/B 盲聽](DESIGN.md)** · **[用圖形介面切換音色與語速](VOICE.md)** · [安裝](#install) · [貼給 Muse 的設定](#muse) · [排錯](#fix)
+**[自動聊天語氣與情緒強度](EMOTION.md)** · **[同音色比較 CosyVoice 3 和 IndexTTS-2.5](ENGINES.md)** · **[免錄音設計新聲線與 A/B 盲聽](DESIGN.md)** · **[用圖形介面切換音色與語速](VOICE.md)** · [安裝](#install) · [貼給 Muse 的設定](#muse) · [排錯](#fix)
 
 > 這是非官方的 Windows 本機工具，沒有更動 Muse 內建通話、麥克風或其他聊天室。Muse 必須能在已連線的電腦建立文字檔。語音在本機生成，聊天本身仍經過 Muse。請先用不含個資的句子測試。
 

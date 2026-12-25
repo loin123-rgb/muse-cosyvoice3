@@ -17,6 +17,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from types import SimpleNamespace
 
+from emotion import Control, Tone, MODES, PLAIN, sentences
 from engine_panel import Options, Panel, compare
 from index_link import COSY, INDEX, Index
 from voice_bank import Library, Voice, tempo
@@ -33,6 +34,8 @@ inbox.mkdir(exist_ok=True)
 v = SimpleNamespace()
 
 
+emotion_path = base / "emotion.local.json"
+control = Control.load(emotion_path)
 options = Options(base)
 index = Index()
 library = Library(base, engine)
@@ -118,12 +121,18 @@ def watch():
                 seen.pop(p, None)
                 if paused:
                     continue
-                for line in re.findall(r".{1,110}(?:[。！？!?；]|$)|.{1,110}", text):
-                    if re.search(r"[\u3400-\u9fffA-Za-z0-9]", line):
-                        jobs.put(
-                            (epoch, line, time.perf_counter(), active, options.current)
+                for line, tone in sentences(text, control):
+                    jobs.put(
+                        (
+                            epoch,
+                            line,
+                            time.perf_counter(),
+                            active,
+                            options.current,
+                            tone,
                         )
-                        note("接收", f"{len(line)} 字")
+                    )
+                    note("接收", f"{len(line)} 字")
         except (OSError, UnicodeError):
             pass
         time.sleep(0.12)
@@ -176,11 +185,14 @@ def audio():
             note("音訊錯誤", type(e).__name__)
 
 
-def render(text, profile, name):
+def render(text, profile, name, tone=Tone()):
     if name == INDEX:
         yield from tempo(
             index.chunks(
-                options.root, profile.source(base, engine), v.cc.convert(text)
+                options.root,
+                profile.source(base, engine),
+                v.cc.convert(text),
+                tone.vector(),
             ),
             profile.speed,
         )
@@ -190,18 +202,22 @@ def render(text, profile, name):
         profile.transcript
     )
     cache_key = (speaker, speaker.stat().st_mtime_ns, prompt)
-    if getattr(v, "cached", None) != cache_key:
+    expressive = tone.name != PLAIN
+    if not expressive and getattr(v, "cached", None) != cache_key:
         profile.validate(base, engine)
         v.model.add_zero_shot_spk(prompt, str(speaker), "voice")
         v.cached = cache_key
     v.model.model.token_hop_len = 25
 
     def chunks():
-        for packet in v.model.inference_zero_shot(
+        infer = (
+            v.model.inference_instruct2 if expressive else v.model.inference_zero_shot
+        )
+        for packet in infer(
             v.cc.convert(text),
-            prompt,
+            tone.instruction() if expressive else prompt,
             str(speaker),
-            zero_shot_spk_id="voice",
+            zero_shot_spk_id="" if expressive else "voice",
             stream=True,
             text_frontend=False,
         ):
@@ -212,10 +228,10 @@ def render(text, profile, name):
     yield from tempo(chunks(), profile.speed)
 
 
-def synth(text, key, profile, warm=False, name=COSY):
+def synth(text, key, profile, warm=False, name=COSY, tone=Tone()):
     t0 = time.perf_counter()
     length = 0
-    for a in render(text, profile, name):
+    for a in render(text, profile, name, tone):
         if key == epoch and not warm:
             pcm.put((key, a, length == 0, t0))
         length += len(a)
@@ -249,7 +265,7 @@ def worker():
                 index.close()
             continue
         if job[0] == "compare":
-            _, profile, text, reply, folder = job
+            _, profile, text, reply, folder, tone = job
             try:
                 import torch
 
@@ -264,7 +280,7 @@ def worker():
                         folder,
                         profile,
                         text,
-                        render,
+                        lambda t, p, n: render(t, p, n, tone),
                         lambda name: (
                             index.peak
                             if name == INDEX
@@ -278,7 +294,7 @@ def worker():
                 if options.current != INDEX:
                     index.close()
             continue
-        key, line, arrived, profile, name = job
+        key, line, arrived, profile, name, tone = job
         if key != epoch:
             continue
         try:
@@ -295,7 +311,8 @@ def worker():
                 pcm.put((key, data, True, time.perf_counter()))
                 continue
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
-            synth(line, key, profile, name=name)
+            events.put(("語氣", tone.name))
+            synth(line, key, profile, name=name, tone=tone)
         except Exception as e:
             note("合成失敗", type(e).__name__)
             events.put(("error", str(e)))
@@ -323,6 +340,9 @@ def pump():
         k, t = events.get()
         if k == "error":
             messagebox.showerror("語音服務", t[:450])
+            continue
+        if k == "語氣":
+            last_tone.set("本句  " + t)
             continue
         status.set(k + "   " + t)
         if k == "接收":
@@ -409,7 +429,7 @@ def preview():
             if not tmp.exists():
                 tmp.write_bytes(data)
             profile = Voice(str(tmp), profile.transcript, profile.speed)
-        jobs.put_nowait((epoch, text, time.perf_counter(), profile, options.current))
+        queue_preview(text, profile)
         hint.set(f"試聽已排入佇列   ·   {profile.speed:.2f}×   ·   聊天設定未變更")
     except Exception as e:
         messagebox.showerror("無法試聽", str(e))
@@ -445,13 +465,22 @@ def apply_voice(name, profile):
 editor = None
 
 
+def queue_preview(text, profile):
+    tone = Tone()
+    if text is not None:
+        text, tone = control.resolve(text)
+        if not text:
+            raise ValueError("請在情緒標記後輸入台詞。")
+    jobs.put_nowait((epoch, text, time.perf_counter(), profile, options.current, tone))
+
+
 def listen_design(text, profile):
     if not ready or jobs.full():
         raise ValueError("請等語音工作室暖機完成或清空佇列。")
     # Generated playback clips can be shorter than a valid speaker prompt.
     if text is not None:
         profile.validate(base, engine)
-    jobs.put_nowait((epoch, text, time.perf_counter(), profile, options.current))
+    queue_preview(text, profile)
 
 
 panel = None
@@ -479,6 +508,9 @@ def enqueue_compare(profile, text, reply, folder):
         raise ValueError("請等接收器就緒後再比較。")
     import shutil
 
+    text, tone = control.resolve(text)
+    if not text:
+        raise ValueError("請輸入台詞。")
     frozen = folder / "reference.wav"
     shutil.copyfile(profile.source(base, engine), frozen)
     jobs.put_nowait(
@@ -488,6 +520,7 @@ def enqueue_compare(profile, text, reply, folder):
             text,
             reply,
             folder,
+            tone,
         )
     )
 
@@ -551,7 +584,7 @@ def build():
         sample, \
         dropdown
     app = tk.Tk()
-    app.title("Muse 語音工作室   ·   雙引擎")
+    app.title("Muse 語音工作室   ·   雙引擎語氣控制")
     bg = "#f2f5f8"
     ink = "#182944"
     muted = "#48627a"
@@ -646,6 +679,39 @@ def build():
     box.pack(side="left")
     box.bind("<<ComboboxSelected>>", select_engine)
     btn(engines, "引擎盲聽 A/B", open_compare, True)
+    global last_tone
+    last_tone = var("本句  —")
+    r = row(outer, 7)
+    label(r, "聊天語氣  ", bold=True)
+    mode = var(control.mode)
+    mood = ttk.Combobox(r, textvariable=mode, values=MODES, state="readonly", width=8)
+    mood.pack(side="left")
+    level = tk.DoubleVar(value=control.level)
+    amount = var(f"  強度 {control.level}%")
+    label(r, variable=amount)
+    pending = None
+
+    def persist():
+        try:
+            control.save(emotion_path)
+        except OSError as exc:
+            hint.set("語氣未能儲存 " + str(exc))
+
+    def adjust_tone(*args):
+        global control
+        nonlocal pending
+        control = Control(mode.get(), round(level.get()))
+        amount.set(f"  強度 {control.level}%")
+        if pending:
+            app.after_cancel(pending)
+        pending = app.after(220, persist)
+        hint.set("自動會依每句台詞判斷。選自然或將強度設為 0 可關閉。")
+
+    mood.bind("<<ComboboxSelected>>", adjust_tone)
+    ttk.Scale(r, variable=level, from_=0, to=100, command=adjust_tone).pack(
+        side="left", fill="x", expand=True, padx=10
+    )
+    label(r, variable=last_tone, color=accent)
     state = row(outer, 5)
     label(state, variable=summary, color=accent, bold=True)
     label(state, "     ")

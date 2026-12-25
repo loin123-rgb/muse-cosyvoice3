@@ -36,6 +36,7 @@ def main():
             for packet in model.infer(
                 spk_audio_prompt=req["wav"],
                 text=req["text"],
+                emo_vector=req.get("emotion"),
                 lang="zh",
                 output_path=None,
                 stream_return=True,

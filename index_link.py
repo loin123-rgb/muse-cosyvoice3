@@ -93,14 +93,15 @@ class Index:
             raise
         return True
 
-    def chunks(self, root, wav, text):
+    def chunks(self, root, wav, text, vector=None):
         import numpy as np
         import soxr
 
         self.ensure(root)
         try:
             self.process.stdin.write(
-                json.dumps(dict(wav=str(wav), text=text)).encode() + b"\n"
+                json.dumps(dict(wav=str(wav), text=text, emotion=vector)).encode()
+                + b"\n"
             )
             self.process.stdin.flush()
             got = False
