@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import queue
-import re
 import stat
 import sys
 import tempfile
@@ -20,6 +19,7 @@ from types import SimpleNamespace
 
 from emotion import MODES, Control, Tone, muse_prompt, sentences
 from index_link import Index, validate
+from sources import Routes, show_sources, source_of
 from voice_bank import Library, Voice, atomic_write, tempo
 
 base = Path(__file__).resolve().parent
@@ -43,6 +43,7 @@ v = SimpleNamespace()
 emotion_path = base / "emotion.local.json"
 control = Control.load(emotion_path)
 index = Index()
+routes = Routes(base)
 library = Library(base, engine)
 active = library.current
 
@@ -84,16 +85,26 @@ def watch():
             time.sleep(0.2)
             continue
         try:
-            for p in sorted(inbox.glob("mochi-*.txt")):
+            pending = []
+            for p in inbox.glob("*.txt"):
+                source = source_of(p.name)
+                if not source:
+                    continue
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                pending.append((st.st_mtime_ns, p, source, st))
+            for _, p, source, st in sorted(pending):
                 if paused:
                     break
-                if not re.fullmatch(r"mochi-[0-9_-]{3,48}\.txt", p.name):
+                profile = routes.voice(source, library)
+                if profile is None:
                     continue
-                st = p.lstat()
                 if (
                     not stat.S_ISREG(st.st_mode)
                     or st.st_nlink != 1
-                    or st.st_file_attributes & 1024
+                    or getattr(st, "st_file_attributes", 0) & 1024
                     or not 0 < st.st_size <= 4096
                 ):
                     continue
@@ -104,11 +115,14 @@ def watch():
                 age = time.time() - st.st_mtime
                 if age < 0.2 or age > 180 or jobs.full():
                     continue
-                text = p.read_bytes().decode("utf-8-sig").strip()
+                try:
+                    text = p.read_bytes().decode("utf-8-sig").strip()
+                except (OSError, UnicodeError):
+                    continue
                 if (
                     not text
                     or len(text) > 600
-                    or p.stat().st_mtime_ns != st.st_mtime_ns
+                    or p.lstat().st_mtime_ns != st.st_mtime_ns
                 ):
                     continue
                 # Only consume the dedicated, newly received speech files.
@@ -124,11 +138,12 @@ def watch():
                             epoch,
                             line,
                             time.perf_counter(),
-                            active,
+                            profile,
                             tone,
+                            source,
                         )
                     )
-                    note("接收", f"{len(line)} 字")
+                    note("接收", f"{source} · {len(line)} 字")
         except (OSError, UnicodeError):
             pass
         time.sleep(0.12)
@@ -217,14 +232,14 @@ def worker():
         ready = True
         note(
             "已就緒",
-            "等待 Muse 新台詞" if active.wav else "請先匯入 WAV 或設計音色並儲存",
+            "等待 AI 新台詞" if active.wav else "請先匯入 WAV 或設計音色並儲存",
         )
     except Exception as e:
         note("啟動失敗", type(e).__name__)
         events.put(("error", str(e)))
         return
     while True:
-        key, line, arrived, profile, tone = jobs.get()
+        key, line, arrived, profile, tone, source = jobs.get()
         if key != epoch:
             continue
         try:
@@ -241,7 +256,7 @@ def worker():
                 pcm.put((key, data, True, time.perf_counter()))
                 continue
             note("開始合成", f"已排隊 {time.perf_counter() - arrived:.2f} 秒")
-            note("語氣", f"{tone.name} {tone.level}%")
+            note("語氣", f"{source} · {tone.name} {tone.level}%")
             synth(line, key, profile, tone=tone)
         except Exception as e:
             note("合成失敗", type(e).__name__)
@@ -413,7 +428,7 @@ def queue_preview(text, profile):
     if len(parts) > jobs.maxsize - jobs.qsize():
         raise ValueError("試聽佇列已滿。")
     for line, tone in parts:
-        jobs.put_nowait((epoch, line, time.perf_counter(), profile, tone))
+        jobs.put_nowait((epoch, line, time.perf_counter(), profile, tone, "試聽"))
 
 
 def listen_design(text, profile):
@@ -572,6 +587,7 @@ def build():
         hint.set("已複製，請貼到 Muse 語音副聊天室。聊天語氣請選自動，強度大於 0。")
 
     btn(engines, "複製 Muse 指令", copy_prompt, True)
+    btn(engines, "AI 語音來源", lambda: show_sources(app, routes, library, inbox), True)
     global last_tone
     last_tone = var("本句  —")
     r = row(outer, 7)
@@ -598,7 +614,7 @@ def build():
         if pending:
             app.after_cancel(pending)
         pending = app.after(220, persist)
-        hint.set("自動優先採用 Muse 指定的強度，滑桿為預設值。0 可關閉情緒。")
+        hint.set("自動優先採用 AI 指定的強度，滑桿為預設值。0 可關閉情緒。")
 
     mood.bind("<<ComboboxSelected>>", adjust_tone)
     ttk.Scale(r, variable=level, from_=0, to=100, command=adjust_tone).pack(

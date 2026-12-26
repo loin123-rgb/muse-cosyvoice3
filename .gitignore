@@ -25,3 +25,4 @@ engines.local.json
 index-runtime/
 emotion.local.json
 .studio/
+sources.local.json
